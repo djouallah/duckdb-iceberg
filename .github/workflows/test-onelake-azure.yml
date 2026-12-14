@@ -1,0 +1,104 @@
+name: Test OneLake Azure Authorization Reusable
+# Fork only: needs an Entra ID app with a federated credential for this branch, never part of the upstream PR
+on:
+  workflow_call:
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+      AZURE_TENANT_ID:
+        required: true
+      ONELAKE_WAREHOUSE:
+        required: true
+
+# azure/login exchanges the GitHub OIDC token for an Entra ID token
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  test-onelake-azure:
+    name: Test OAuth2 with an azure token secret against OneLake
+    runs-on: ${{ github.repository_owner == 'duckdb' && 'namespace-profile-linux-x64' || 'ubuntu-latest' }}
+    env:
+      GEN: ninja
+      CC: clang-20
+      CXX: clang++-20
+      ASAN_SYMBOLIZER_PATH: "/usr/bin/llvm-symbolizer"
+      # detect_leaks=0: the Azure SDK keeps a global curl connection pool until exit, which LeakSanitizer
+      # reports (duckdb-azure's own token tests turn leak detection off for the same reason)
+      ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=0:external_symbolizer_path=/usr/bin/llvm-symbolizer"
+      LSAN_OPTIONS: "suppressions=${{ github.workspace }}/.combined-sanitizer-leak-suppressions.txt"
+      UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          submodules: 'true'
+
+      - name: Install tools
+        run: python3 duckdb/scripts/ci/retry.py -- make -C duckdb toolsci
+
+      - name: Fix ASan runtime
+        # libclang_rt.asan_static.a is missing in ubuntu 24.04, same workaround as BuildIceberg.yml
+        run: |
+          asan_static_dir="/usr/lib/llvm-20/lib/clang/20/lib/x86_64-pc-linux-gnu"
+          asan_static_target="/usr/lib/llvm-20/lib/clang/20/lib/linux/libclang_rt.asan_static-x86_64.a"
+          if [[ ! -e "${asan_static_dir}/libclang_rt.asan_static.a" && -e "${asan_static_target}" ]]; then
+            sudo mkdir -p "${asan_static_dir}"
+            sudo ln -sf "${asan_static_target}" "${asan_static_dir}/libclang_rt.asan_static.a"
+          fi
+
+      - name: Setup Ccache
+        uses: hendrikmuhs/ccache-action@main
+        with:
+          key: ${{ github.job }}
+          save: ${{ github.ref == 'refs/heads/main' || github.repository != 'duckdb/duckdb' }}
+          max-size: 5GB
+          evict-old-files: job
+
+      # The only build with the azure extension linked in: iceberg itself never links against azure
+      # (see test/configs/azure_extension_config.cmake), so release builds and the other test jobs leave it out.
+      - name: Build (relassert with azure)
+        uses: duckdb/duckdb-ci/build-duckdb@main
+        env:
+          STATIC_LIBCPP: 1
+          EXPORT_DYNAMIC_SYMBOLS: 1
+          REDUCE_SYMBOLS: 1
+          EXTENSION_STATIC_BUILD: 0
+          FORCE_DEBUG: 1
+          FORCE_ASSERT: 1
+          EXTRA_EXTENSION_CONFIGS: ${{ github.workspace }}/test/configs/azure_extension_config.cmake
+          # Merge azure's own vcpkg.json and overlay ports into the manifest, so iceberg's vcpkg.json stays azure-free
+          DUCKDB_NEW_EXTENSION_BUILD: 1
+        with:
+          build-type: relassert
+          build: python3 duckdb/scripts/ci/retry.py -- make relassert
+          vcpkg-commit: cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3 # Release 2026.06.24
+
+      - name: Prepare leak suppressions
+        run: |
+          cp duckdb/.sanitizer-leak-suppressions.txt .combined-sanitizer-leak-suppressions.txt
+          printf '\n' >> .combined-sanitizer-leak-suppressions.txt
+          cat .sanitizer-leak-suppressions.txt >> .combined-sanitizer-leak-suppressions.txt
+
+      # needs llvm for the external symbolizer path
+      - name: Install dependencies
+        run: |
+          sudo apt update -y -qq
+          sudo apt install -y -qq python3-venv tar pkg-config llvm
+
+      - name: Azure login (GitHub OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Run OneLake tests
+        env:
+          ONELAKE_WAREHOUSE: ${{ secrets.ONELAKE_WAREHOUSE }}
+          ONELAKE_TABLE: test.calendar_iceberg
+        run: |
+          ./build/relassert/test/unittest --order lex "$PWD/test/sql/cloud/onelake/*"

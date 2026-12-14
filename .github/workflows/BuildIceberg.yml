@@ -209,6 +209,17 @@ jobs:
     name: Test against Azure mock token endpoint and catalog
     uses: ./.github/workflows/test-azure-mock-catalog.yml
 
+  test-onelake-azure:
+    name: Test OAuth2 with an azure token secret against OneLake
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/test-onelake-azure.yml
+    secrets:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ONELAKE_WAREHOUSE: ${{ secrets.ONELAKE_WAREHOUSE }}
+
   test-gravitino:
     name: Test against Gravitino Catalog
     needs: test-fixture
